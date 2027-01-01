@@ -1,0 +1,11 @@
+RELIC FIREWALL v2.0.0-PRIVATE — CONFIDENTIAL PRE-FILING KERNEL
+==============================================================
+DO NOT push this archive to any public GitHub repository, npm registry,
+GitHub Pages site, or public blog/social post prior to securing your
+provisional patent filing date.
+
+- package.json has "private": true to prevent accidental npm publish.
+- Keep your public Arna07Nandi/relic repo at v1.2.0 until filed.
+- Contains: FOLD_REF + relic_unfold, Cross-Boundary Taint Gate, 3-Root
+  Equivalence Receipts + Offline Replay Verifier, 34-test suite, and
+  reproducible B1-B5 systems benchmarks.

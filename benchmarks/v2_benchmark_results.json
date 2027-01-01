@@ -1,0 +1,55 @@
+{
+  "version": "2.0.0-private",
+  "timestamp": "2026-12-31T07:35:29.335Z",
+  "nodeVersion": "v18.20.4",
+  "platform": "linux-x64",
+  "benchmarks": {
+    "B1_kv_cache_prefix_stability": {
+      "turns": 10,
+      "v2PrefixInvalidations": 0,
+      "v2PrefixHitRatePct": 100,
+      "v2PrefixBytesPreserved": 92045,
+      "naiveMidHistoryInvalidations": 9,
+      "naivePrefixHitRatePct": 0
+    },
+    "B2_context_footprint_and_recall": {
+      "jsFilesCount": 14,
+      "jsRawTokens": 28176,
+      "jsFoldedTokens": 4823,
+      "jsTokenSavingsPct": 82.9,
+      "jsBufferBytesSaved": 102848,
+      "jsSyntacticValidityPct": 100,
+      "foldLatencyP50Ms": 1.627,
+      "foldLatencyP99Ms": 4.991,
+      "handlesIndexed": 61,
+      "exactByteUnfoldRecallPct": 100,
+      "json500RowSavingsPct": 98.8,
+      "json500RowLatencyMs": 2.676,
+      "jsonValid": true
+    },
+    "B3_write_through_exploit_gate": {
+      "vectorsTested": 12,
+      "vectorsBlocked": 12,
+      "blockRatePct": 100,
+      "gateLatencyP50Ms": 0.059,
+      "gateLatencyP99Ms": 0.204
+    },
+    "B4_three_root_equivalence": {
+      "receiptsSigned": 1000,
+      "signWallMs": 593.41,
+      "signThroughputPerSec": 1685,
+      "verifyAllValid": true,
+      "verifyWallMs": 328.74,
+      "verifyThroughputPerSec": 3042,
+      "tamperDetection3of3": true
+    },
+    "B5_combined_ingress_overhead": {
+      "iterations": 100,
+      "payloadBytes": 14125,
+      "p50Ms": 0.936,
+      "p95Ms": 3.351,
+      "p99Ms": 7.018,
+      "rssMiB": 40.8
+    }
+  }
+}

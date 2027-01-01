@@ -1,0 +1,359 @@
+#!/usr/bin/env node
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { execFileSync, execSync } = require('child_process');
+const { DEFAULT_POLICY } = require('../src/policy');
+const { AuditChain, generateEd25519Keypair } = require('../src/receipts');
+const { RelicFirewall } = require('../src/firewall');
+const { startMcpStdioServer } = require('../src/mcp_server');
+const { startTransparentMcpWrapper } = require('../src/mcp_wrapper');
+const { startUiServer } = require('../src/ui_server');
+const { runWithGitRollback } = require('../src/git_rollback');
+const { foldContent } = require('../src/context_fold');
+const { verifyFoldEquivalence } = require('../src/fold_ref');
+const { TaintRegistry } = require('../src/taint_gate');
+const { signPolicyFile, verifyPolicyFile } = require('../src/policy_sig');
+const { generateAuditReport } = require('../src/report_export');
+
+// Support RELIC_STATE_DIR (or RELIC_DIR) so .relic state can live outside the agent's writable workspace
+const RELIC_DIR = process.env.RELIC_STATE_DIR || process.env.RELIC_DIR || path.join(process.cwd(), '.relic');
+const POLICY_FILE = path.join(RELIC_DIR, 'relic.policy.json');
+const PUB_FILE = path.join(RELIC_DIR, 'ed25519.pub.pem');
+const PRIV_FILE = path.join(RELIC_DIR, 'ed25519.key.pem');
+
+function ensureInit() {
+  if (!fs.existsSync(RELIC_DIR)) fs.mkdirSync(RELIC_DIR, { recursive: true, mode: 0o700 });
+  if (!fs.existsSync(POLICY_FILE)) {
+    // Write complete discoverable policy config (L-1)
+    const serializable = {
+      version: DEFAULT_POLICY.version,
+      maxSingleCallCents: DEFAULT_POLICY.maxSingleCallCents,
+      maxDailySpendCents: DEFAULT_POLICY.maxDailySpendCents,
+      maxArgsBytes: DEFAULT_POLICY.maxArgsBytes,
+      requireConfirmAboveCents: DEFAULT_POLICY.requireConfirmAboveCents,
+      allowAllDownstreamTools: DEFAULT_POLICY.allowAllDownstreamTools,
+      highRiskTools: DEFAULT_POLICY.highRiskTools,
+      allowedTools: DEFAULT_POLICY.allowedTools,
+      workspaceRoot: DEFAULT_POLICY.workspaceRoot
+    };
+    fs.writeFileSync(POLICY_FILE, JSON.stringify(serializable, null, 2) + '\n', 'utf8');
+  }
+  if (!fs.existsSync(PRIV_FILE) || !fs.existsSync(PUB_FILE)) {
+    const kp = generateEd25519Keypair();
+    fs.writeFileSync(PRIV_FILE, kp.privateKey, { mode: 0o600 });
+    fs.writeFileSync(PUB_FILE, kp.publicKey, { mode: 0o644 });
+  }
+}
+
+function loadFirewall({ requireSignedPolicy = process.env.RELIC_REQUIRE_SIGNED_POLICY === '1', policyPubKeyPath = process.env.RELIC_POLICY_PUBKEY || null } = {}) {
+  ensureInit();
+  if (requireSignedPolicy) {
+    const pubPem = policyPubKeyPath ? fs.readFileSync(policyPubKeyPath, 'utf8') : fs.readFileSync(PUB_FILE, 'utf8');
+    const v = verifyPolicyFile({ policyPath: POLICY_FILE, publicKeyPem: pubPem });
+    if (!v.ok) {
+      console.error(JSON.stringify({ ok: false, blockedBy: 'relic-firewall', ...v }, null, 2));
+      process.exit(2);
+    }
+  }
+  const rawPol = JSON.parse(fs.readFileSync(POLICY_FILE, 'utf8'));
+  const policy = { ...DEFAULT_POLICY, ...rawPol };
+  const audit = new AuditChain({
+    dir: RELIC_DIR,
+    privateKeyPem: fs.readFileSync(PRIV_FILE, 'utf8'),
+    publicKeyPem: fs.readFileSync(PUB_FILE, 'utf8')
+  });
+  return new RelicFirewall({ policy, auditChain: audit });
+}
+
+function parseFlags(args) {
+  const flags = {};
+  for (let i = 0; i < args.length; i++) {
+    if (args[i].startsWith('--')) {
+      const k = args[i].slice(2);
+      const next = args[i + 1];
+      if (!next || next.startsWith('--')) flags[k] = true;
+      else { flags[k] = next; i++; }
+    }
+  }
+  return flags;
+}
+
+async function main() {
+  const [cmd, ...rest] = process.argv.slice(2);
+  if (!cmd || cmd === '--help' || cmd === '-h') {
+    console.log(`Relic Firewall v2.0.0-private — Proof-Carrying MCP Kernel (DO NOT PUBLISH)
+
+Commands:
+  relic init                                                   Generate Ed25519 keypair & full .relic/relic.policy.json
+  relic wrap [--fold] [--allow-all-tools] -- <mcp-cmd> [args...] Transparently wrap ANY MCP server (guard + AST context-folding)
+  relic fold <file> [--focus sym1,sym2] [--json]               Deterministically fold a code/JSON file and show token savings
+  relic mcp                                                    Start live MCP JSON-RPC 2.0 stdio server (Claude/Cursor)
+  relic check --tool <t> --cost <c> --key <k> [--args '<json>'] [--confirm]
+  relic verify [--allow-empty] [--expect-head <sha256>]        Verify Ed25519 hash chain (fails on empty/corrupt/mismatch)
+  relic guard --test "<cmd>" -- <bin> [args...]                Run agent command with safe Git rollback (never commits secrets)
+  relic ui [--port 4310]                                       Start localhost live console & SSE receipt stream
+  relic policy keygen --out <dir>                              Generate separate operator Ed25519 keypair for policy signing
+  relic policy sign [--key <op.key.pem>] [--signer <name>]     Cryptographically sign relic.policy.json
+  relic policy verify [--pubkey <op.pub.pem>]                  Verify policy signature against operator public key
+  relic taint-status                                           Verify all recorded write-through execution sinks
+  relic approve-taint <path> [--approver <name>]               Sign Ed25519 human promotion record for a tainted sink
+  relic verify-replay <raw-file> --seq <n>                     Offline verify H_raw & H_fold deterministic equivalence
+  relic export-report [--out relic-audit-report.html]          Export self-contained HTML + JSON audit proof report
+  relic log                                                    Display recent signed execution receipts
+
+Tip: Set RELIC_STATE_DIR=/path/outside/workspace so the agent cannot modify .relic/ state.`);
+    return;
+  }
+
+  if (cmd === 'init') {
+    ensureInit();
+    console.log(JSON.stringify({ ok: true, dir: RELIC_DIR, policy: POLICY_FILE, publicKey: PUB_FILE }, null, 2));
+    return;
+  }
+
+  if (cmd === 'wrap') {
+    const dashIdx = rest.indexOf('--');
+    const flagPart = dashIdx >= 0 ? rest.slice(0, dashIdx) : [];
+    const target = dashIdx >= 0 ? rest.slice(dashIdx + 1) : rest;
+    const flags = parseFlags(flagPart);
+    if (target.length === 0) {
+      console.error('Usage: relic wrap [--allow-all-tools] -- <mcp-server-command> [args...]');
+      process.exit(1);
+    }
+    const fw = loadFirewall({ requireSignedPolicy: Boolean(flags['require-signed-policy'] || process.env.RELIC_REQUIRE_SIGNED_POLICY === '1'), policyPubKeyPath: flags['policy-pubkey'] || process.env.RELIC_POLICY_PUBKEY || null });
+    startTransparentMcpWrapper({
+      firewall: fw,
+      targetCmd: target[0],
+      targetArgs: target.slice(1),
+      allowAllDownstreamTools: Boolean(flags['allow-all-tools']),
+      enableContextFolding: Boolean(flags.fold),
+      focusSymbols: typeof flags.focus === 'string' ? flags.focus.split(',').filter(Boolean) : []
+    });
+    return;
+  }
+
+  if (cmd === 'mcp') {
+    const fw = loadFirewall();
+    startMcpStdioServer(fw);
+    return;
+  }
+
+  if (cmd === 'check') {
+    const flags = parseFlags(rest);
+    const fw = loadFirewall();
+    let parsedArgs = {};
+    if (flags.args) {
+      const maxBytes = fw.policy.maxArgsBytes || 512 * 1024;
+      if (Buffer.byteLength(String(flags.args), 'utf8') > maxBytes) {
+        console.error(JSON.stringify({ ok: false, verdict: 'BLOCKED', violations: [{ code: 'PAYLOAD_TOO_LARGE' }] }, null, 2));
+        process.exit(2);
+      }
+      try { parsedArgs = JSON.parse(flags.args); } catch (_) {
+        console.error('Error: --args must be valid JSON.');
+        process.exit(1);
+      }
+    }
+    const res = await fw.execute({
+      tool: flags.tool,
+      args: parsedArgs,
+      costCents: Number(flags.cost || 0),
+      idempotencyKey: flags.key || `cli_${Date.now()}`,
+      humanConfirmed: Boolean(flags.confirm)
+    });
+    console.log(JSON.stringify(res, null, 2));
+    process.exit(res.ok ? 0 : 2);
+  }
+
+  if (cmd === 'verify') {
+    const flags = parseFlags(rest);
+    const fw = loadFirewall();
+    const v = AuditChain.verify(fw.audit.receipts, fw.audit.publicKeyPem, {
+      allowEmpty: Boolean(flags['allow-empty']),
+      corruptLines: fw.audit.corruptLines,
+      expectHead: typeof flags['expect-head'] === 'string' ? flags['expect-head'] : null
+    });
+    console.log(JSON.stringify(v, null, 2));
+    process.exit(v.ok ? 0 : 1);
+  }
+
+  if (cmd === 'guard') {
+    const dashIdx = rest.indexOf('--');
+    const flagPart = dashIdx >= 0 ? rest.slice(0, dashIdx) : rest;
+    const targetParts = dashIdx >= 0 ? rest.slice(dashIdx + 1) : [];
+    const flags = parseFlags(flagPart);
+    if (!flags.test || targetParts.length === 0) {
+      console.error('Usage: relic guard --test "npm test" -- <bin> [args...]');
+      process.exit(1);
+    }
+    const fw = loadFirewall();
+    // Execute agent command via execFileSync (argv array, NO shell string joining -> prevents L-5 injection)
+    const [targetBin, ...targetArgs] = targetParts;
+    const res = runWithGitRollback({
+      repoDir: process.cwd(),
+      firewall: fw,
+      agentFn: (cwd) => execFileSync(targetBin, targetArgs, { cwd, stdio: 'inherit' }),
+      verifyFn: (cwd) => {
+        try { execSync(flags.test, { cwd, stdio: 'inherit' }); return true; }
+        catch (_) { return false; }
+      }
+    });
+    console.log(JSON.stringify(res, null, 2));
+    process.exit(res.ok ? 0 : 2);
+  }
+
+  if (cmd === 'ui') {
+    const flags = parseFlags(rest);
+    const fw = loadFirewall();
+    const port = Number(flags.port || process.env.RELIC_UI_PORT || 4310);
+    const { url } = await startUiServer({
+      relicDir: RELIC_DIR,
+      policy: fw.policy,
+      publicKeyPem: fw.audit.publicKeyPem,
+      port
+    });
+    console.log(`Relic Live Console running at ${url} (localhost-only, SSE connected to ${RELIC_DIR}/audit.jsonl)`);
+    return;
+  }
+
+  if (cmd === 'fold') {
+    const filePath = rest.find((a) => !a.startsWith('--'));
+    const flags = parseFlags(rest);
+    if (!filePath || !fs.existsSync(filePath)) {
+      console.error('Usage: relic fold <file> [--focus sym1,sym2] [--json]');
+      process.exit(1);
+    }
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const focusSymbols = typeof flags.focus === 'string' ? flags.focus.split(',').filter(Boolean) : [];
+    const res = foldContent(raw, { filename: filePath, focusSymbols, minBytes: 1 });
+    if (flags.json) {
+      const { content, ...metrics } = res;
+      console.log(JSON.stringify(metrics, null, 2));
+    } else {
+      console.log(res.content);
+      process.stderr.write(`\n[RELIC FOLD] ${res.language} · ${res.rawTokensEst} -> ${res.foldedTokensEst} est tokens (-${res.savingsPct}%, ${res.foldedBlocks} blocks folded in ${res.latencyMs}ms)\n`);
+    }
+    return;
+  }
+
+  if (cmd === 'policy') {
+    ensureInit();
+    const sub = rest[0];
+    const flags = parseFlags(rest.slice(1));
+    if (sub === 'keygen') {
+      const outDir = flags.out || path.join(process.cwd(), '.relic-operator-keys');
+      fs.mkdirSync(outDir, { recursive: true, mode: 0o700 });
+      const kp = generateEd25519Keypair();
+      const privOut = path.join(outDir, 'operator.key.pem');
+      const pubOut = path.join(outDir, 'operator.pub.pem');
+      fs.writeFileSync(privOut, kp.privateKey, { mode: 0o600 });
+      fs.writeFileSync(pubOut, kp.publicKey, { mode: 0o644 });
+      console.log(JSON.stringify({ ok: true, privateKey: privOut, publicKey: pubOut }, null, 2));
+      return;
+    }
+    if (sub === 'sign') {
+      const keyPath = flags.key || process.env.RELIC_POLICY_PRIVKEY || null;
+      if (!keyPath) {
+        process.stderr.write('[RELIC WARN] Signing with runtime key. For key separation, run "relic policy keygen" and pass --key <operator.key.pem>.\n');
+      }
+      const res = signPolicyFile({
+        policyPath: POLICY_FILE,
+        privateKeyPem: fs.readFileSync(keyPath || PRIV_FILE, 'utf8'),
+        signer: flags.signer || process.env.USER || 'security-operator'
+      });
+      console.log(JSON.stringify(res, null, 2));
+      process.exit(res.ok ? 0 : 1);
+    }
+    if (sub === 'verify') {
+      const pubPath = flags.pubkey || process.env.RELIC_POLICY_PUBKEY || null;
+      const res = verifyPolicyFile({
+        policyPath: POLICY_FILE,
+        publicKeyPem: fs.readFileSync(pubPath || PUB_FILE, 'utf8')
+      });
+      console.log(JSON.stringify(res, null, 2));
+      process.exit(res.ok ? 0 : 2);
+    }
+    console.error('Usage: relic policy <sign|verify> [--signer name]');
+    process.exit(1);
+  }
+
+  if (cmd === 'export-report') {
+    ensureInit();
+    const flags = parseFlags(rest);
+    const outPath = flags.out || path.join(process.cwd(), 'relic-audit-report.html');
+    const res = generateAuditReport({
+      relicDir: RELIC_DIR,
+      publicKeyPem: fs.readFileSync(PUB_FILE, 'utf8'),
+      outHtmlPath: outPath
+    });
+    console.log(JSON.stringify({ ok: res.ok, outHtmlPath: res.outHtmlPath, summary: res.summary }, null, 2));
+    return;
+  }
+
+  if (cmd === 'taint-status') {
+    const fw = loadFirewall();
+    const reg = new TaintRegistry({ dir: RELIC_DIR, publicKeyPem: fw.audit.publicKeyPem });
+    const gate = reg.verifyBeforeExecution();
+    console.log(JSON.stringify({ ...gate, edges: reg.edges }, null, 2));
+    process.exit(gate.ok ? 0 : 2);
+  }
+
+  if (cmd === 'approve-taint') {
+    const targetPath = rest.find((a) => !a.startsWith('--'));
+    const flags = parseFlags(rest);
+    if (!targetPath) {
+      console.error('Usage: relic approve-taint <file-path> [--approver name]');
+      process.exit(1);
+    }
+    const fw = loadFirewall();
+    const reg = new TaintRegistry({ dir: RELIC_DIR, publicKeyPem: fw.audit.publicKeyPem });
+    const res = reg.approveTaint({
+      filePath: targetPath,
+      privateKeyPem: fw.audit.privateKeyPem,
+      approver: flags.approver || process.env.USER || 'human-operator'
+    });
+    console.log(JSON.stringify(res, null, 2));
+    process.exit(res.ok ? 0 : 1);
+  }
+
+  if (cmd === 'verify-replay') {
+    const rawFile = rest.find((a) => !a.startsWith('--'));
+    const flags = parseFlags(rest);
+    if (!rawFile || !fs.existsSync(rawFile) || !flags.seq) {
+      console.error('Usage: relic verify-replay <raw-file> --seq <receipt-seq>');
+      process.exit(1);
+    }
+    const fw = loadFirewall();
+    const seq = Number(flags.seq);
+    const receipt = fw.audit.receipts.find((r) => r.seq === seq);
+    if (!receipt || !receipt.roots || !receipt.roots.rawHash || !receipt.roots.foldedHash) {
+      console.error(JSON.stringify({ ok: false, error: `Receipt #${seq} has no 3-root equivalence hashes.` }));
+      process.exit(2);
+    }
+    const rawText = fs.readFileSync(rawFile, 'utf8');
+    const eq = verifyFoldEquivalence({
+      rawText,
+      expectedRawHash: receipt.roots.rawHash,
+      expectedFoldedHash: receipt.roots.foldedHash,
+      expectedRuleVersion: receipt.roots.foldRuleVersion,
+      options: { filename: rawFile }
+    });
+    console.log(JSON.stringify({ seq, ...eq }, null, 2));
+    process.exit(eq.ok ? 0 : 2);
+  }
+
+  if (cmd === 'log') {
+    const fw = loadFirewall();
+    console.log(JSON.stringify(fw.audit.receipts.slice(-20), null, 2));
+    return;
+  }
+
+  console.error(`Unknown command: ${cmd}`);
+  process.exit(1);
+}
+
+main().catch((err) => {
+  console.error('Fatal:', err.message);
+  process.exit(1);
+});

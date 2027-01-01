@@ -1,0 +1,44 @@
+{
+  "name": "relic-firewall-v2-private",
+  "version": "2.0.0-private",
+  "description": "Zero-dependency MCP execution firewall & deterministic AST/JSON context-folding proxy: cut token bloat, lock spend caps, quarantine poisoned tools & sign Ed25519 receipts.",
+  "main": "src/index.js",
+  "bin": {
+    "relic": "./bin/relic",
+    "relic-firewall": "./bin/relic"
+  },
+  "scripts": {
+    "test": "node tests/firewall_redteam_test.js && node tests/adversarial_twist_test.js && node tests/security_audit_regression_test.js && node tests/context_fold_stress_test.js && node tests/v2_kernel_test.js && node tests/v2_sellable_firewall_test.js && node tests/crash_consistency_wal_test.js",
+    "bench": "node benchmarks/run_v2_benchmarks.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "ai-agents",
+    "firewall",
+    "security",
+    "claude-code",
+    "cursor",
+    "ed25519",
+    "guardrails",
+    "context-folding",
+    "token-compression",
+    "ast"
+  ],
+  "files": [
+    "bin/",
+    "src/",
+    "ui/",
+    "README.md",
+    "SECURITY.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Arna07Nandi/relic.git"
+  },
+  "private": true
+}
